@@ -229,6 +229,26 @@ async fn normalize_legacy_preferences(prefs: &mut RecordingPreferences) {
     }
 }
 
+/// Folder chosen in the preferences (save_folder). Upstream always wrote meetings
+/// to the default folder and ignored this setting; the saver now reads it here.
+/// Updated every time preferences are loaded (recording start does that) or saved.
+static ACTIVE_RECORDINGS_FOLDER: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+pub fn set_active_recordings_folder(path: &PathBuf) {
+    if let Ok(mut guard) = ACTIVE_RECORDINGS_FOLDER.write() {
+        *guard = Some(path.clone());
+    }
+}
+
+/// Folder where new meeting folders are created: the saved preference, or the default.
+pub fn active_recordings_folder() -> PathBuf {
+    ACTIVE_RECORDINGS_FOLDER
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(get_default_recordings_folder)
+}
+
 /// Get the default recordings folder based on platform
 pub fn get_default_recordings_folder() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -337,6 +357,7 @@ pub async fn load_recording_preferences<R: Runtime>(
     info!("Loaded recording preferences: save_folder={:?}, auto_save={}, format={}, mic={:?}, system={:?}",
           prefs.save_folder, prefs.auto_save, prefs.file_format,
           prefs.preferred_mic_device, prefs.preferred_system_device);
+    set_active_recordings_folder(&prefs.save_folder);
     Ok(prefs)
 }
 
@@ -391,6 +412,7 @@ pub async fn save_recording_preferences<R: Runtime>(
         return Err(anyhow::anyhow!("Failed to save store to disk: {}", e));
     }
 
+    set_active_recordings_folder(&normalized.save_folder);
     info!("Successfully persisted recording preferences to disk");
 
     // Save backend preference to global config
