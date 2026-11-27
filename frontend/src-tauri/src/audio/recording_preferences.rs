@@ -476,13 +476,31 @@ pub async fn open_recordings_folder<R: Runtime>(app: AppHandle<R>) -> Result<(),
 
 #[tauri::command]
 pub async fn select_recording_folder<R: Runtime>(
-    _app: AppHandle<R>,
+    app: AppHandle<R>,
 ) -> Result<Option<String>, String> {
-    // Use Tauri's dialog to select folder
-    // For now, return None - this would need to be implemented with tauri-plugin-dialog
-    // when it's available in the Cargo.toml
-    warn!("Folder selection not yet implemented - using dialog plugin");
-    Ok(None)
+    use tauri_plugin_dialog::DialogExt;
+
+    // Folder picker. Runs on the async runtime thread, so the blocking call is safe here.
+    let Some(picked) = app.dialog().file().blocking_pick_folder() else {
+        return Ok(None); // user cancelled
+    };
+    let path = picked
+        .into_path()
+        .map_err(|e| format!("Invalid folder: {}", e))?;
+
+    ensure_recordings_directory(&path)
+        .map_err(|e| format!("Failed to use folder: {}", e))?;
+
+    let mut prefs = load_recording_preferences(&app)
+        .await
+        .map_err(|e| format!("Failed to load preferences: {}", e))?;
+    prefs.save_folder = path.clone();
+    save_recording_preferences(&app, &prefs)
+        .await
+        .map_err(|e| format!("Failed to save preferences: {}", e))?;
+
+    info!("Recordings folder changed to {:?}", path);
+    Ok(Some(path.to_string_lossy().to_string()))
 }
 
 // Backend selection commands

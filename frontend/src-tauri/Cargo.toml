@@ -187,6 +187,7 @@ whisper-rs = { version = "0.13.2", features = ["raw-api", "metal", "coreml"] }
 whisper-rs = { version = "0.13.2", features = ["raw-api"] }
 ort = { version = "2.0.0-rc.10", features = ["load-dynamic"] }
 futures-channel = "0.3.31"
+winreg = "0.55"
 
 # Linux-specific dependencies
 # Default: CPU-only build (no BLAS)

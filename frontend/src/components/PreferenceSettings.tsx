@@ -110,6 +110,23 @@ export function PreferenceSettings() {
     handleUpdateNotificationSettings();
   }, [notificationsEnabled, notificationSettings, isInitialLoad, previousNotificationsEnabled, updateNotificationSettings])
 
+  // Real recordings folder (from saved preferences, not only the default).
+  const [recordingsPath, setRecordingsPath] = useState<string | null>(null);
+  useEffect(() => {
+    invoke<{ save_folder: string }>('get_recording_preferences')
+      .then((p) => setRecordingsPath(p.save_folder))
+      .catch((e) => console.error('Failed to load recordings folder:', e));
+  }, []);
+
+  const handleChangeRecordingsFolder = async () => {
+    try {
+      const picked = await invoke<string | null>('select_recording_folder');
+      if (picked) setRecordingsPath(picked);
+    } catch (error) {
+      console.error('Failed to change recordings folder:', error);
+    }
+  };
+
   const handleOpenFolder = async (folderType: 'database' | 'models' | 'recordings') => {
     try {
       switch (folderType) {
@@ -201,8 +218,9 @@ export function PreferenceSettings() {
           <div className="p-4 border rounded-lg bg-gray-50">
             <div className="font-medium mb-2">Meeting Recordings</div>
             <div className="text-sm text-gray-600 mb-3 break-all font-mono text-xs">
-              {storageLocations?.recordings || 'Loading...'}
+              {recordingsPath || storageLocations?.recordings || 'Loading...'}
             </div>
+<div className="flex gap-2">
             <button
               onClick={() => handleOpenFolder('recordings')}
               className="flex items-center gap-2 px-3 py-2 text-sm border border-gray-300 rounded-md hover:bg-gray-100 transition-colors"
@@ -210,6 +228,14 @@ export function PreferenceSettings() {
               <FolderOpen className="w-4 h-4" />
               Open Folder
             </button>
+            <button
+              onClick={handleChangeRecordingsFolder}
+              className="flex items-center gap-2 px-3 py-2 text-sm border border-gray-300 rounded-md hover:bg-gray-100 transition-colors"
+            >
+              <FolderOpen className="w-4 h-4" />
+              Change Folder
+            </button>
+            </div>
           </div>
         </div>
 

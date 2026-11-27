@@ -54,6 +54,7 @@ pub mod parakeet_engine;
 pub mod state;
 pub mod summary;
 pub mod tray;
+pub mod teams_watcher;
 pub mod utils;
 pub mod whisper_engine;
 
@@ -630,6 +631,9 @@ pub fn run() {
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);
             }
+
+            // Gravação automática de chamadas do Teams (só no Windows)
+            teams_watcher::spawn(_app.handle().clone());
 
             // Initialize notification system with proper defaults
             log::info!("Initializing notification system...");

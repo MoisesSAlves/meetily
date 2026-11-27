@@ -242,8 +242,11 @@ export function useRecordingStart(
 
           // Start the actual backend recording
           try {
-            // Generate meeting title
-            const generatedMeetingTitle = generateMeetingTitle();
+            // Generate meeting title. A title sent by the backend (e.g. the
+            // Teams auto-record watcher) takes priority over the generated one.
+            const backendTitle = sessionStorage.getItem('autoStartMeetingTitle');
+            sessionStorage.removeItem('autoStartMeetingTitle');
+            const generatedMeetingTitle = backendTitle?.trim() || generateMeetingTitle();
 
             // Set STARTING status before initiating backend recording
             setStatus(RecordingStatus.STARTING, 'Initializing recording...');

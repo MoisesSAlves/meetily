@@ -58,63 +58,81 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
         if crate::is_recording().await {
-            // Immediately show stopping state
-            set_tray_state(&app_clone, RecordingState::Stopping);
-
-            log::info!("Tray toggle: Stopping recording...");
-
-            // Generate save path (same as RecordingControls.tsx)
-            let data_dir = match app_clone.path().app_data_dir() {
-                Ok(dir) => dir,
-                Err(e) => {
-                    log::error!("Failed to get app data dir: {}", e);
-                    update_tray_menu_async(&app_clone).await;
-                    return;
-                }
-            };
-
-            let timestamp = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
-            let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
-
-            // Call Rust stop_recording command (like pause/resume pattern)
-            let stop_result = crate::audio::recording_commands::stop_recording(
-                app_clone.clone(),
-                crate::audio::recording_commands::RecordingArgs {
-                    save_path: save_path.to_string_lossy().to_string(),
-                },
-            )
-            .await;
-
-            // Handle result
-            match stop_result {
-                Ok(StopOutcome::Stopped) => {
-                    log::info!("Tray toggle: Recording stopped successfully");
-
-                    // Trigger frontend post-processing via event (works from any page)
-                    // (SQLite save, navigation, analytics)
-                    if let Err(e) = app_clone.emit("recording-stop-complete", true) {
-                        log::error!("Tray toggle: Failed to emit recording-stop-complete event: {}", e);
-                    }
-                }
-                Ok(StopOutcome::AlreadyStopping) => {},
-                Ok(StopOutcome::NotActive) => update_tray_menu_async(&app_clone).await,
-                Err(e) => {
-                    log::error!("Tray toggle: Failed to stop recording: {}", e);
-                    // Revert tray state on error
-                    update_tray_menu_async(&app_clone).await;
-                }
-            }
+            stop_recording_and_finalize(app_clone).await;
         } else {
-            // Immediately show starting state
-            set_tray_state(&app_clone, RecordingState::Starting);
-
-            log::info!("Emitting start recording event from tray");
-            if let Some(window) = app_clone.get_webview_window("main") {
-                let _ = window.eval("sessionStorage.setItem('autoStartRecording', 'true')"); // Set the flag to start recording automatically
-                let _ = window.eval("window.location.assign('/')");
-            }
+            start_recording_from_backend(&app_clone, None, false);
         }
     });
+}
+
+/// Para a gravação atual e dispara o pós-processamento do frontend.
+/// Usado pelo menu da bandeja e pela gravação automática do Teams.
+pub async fn stop_recording_and_finalize<R: Runtime>(app_clone: AppHandle<R>) {
+    // Immediately show stopping state
+    set_tray_state(&app_clone, RecordingState::Stopping);
+
+    log::info!("Tray toggle: Stopping recording...");
+
+    // Generate save path (same as RecordingControls.tsx)
+    let data_dir = match app_clone.path().app_data_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            log::error!("Failed to get app data dir: {}", e);
+            update_tray_menu_async(&app_clone).await;
+            return;
+        }
+    };
+
+    let timestamp = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
+    let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
+
+    // Call Rust stop_recording command (like pause/resume pattern)
+    let stop_result = crate::audio::recording_commands::stop_recording(
+        app_clone.clone(),
+        crate::audio::recording_commands::RecordingArgs {
+            save_path: save_path.to_string_lossy().to_string(),
+        },
+    )
+    .await;
+
+    // Handle result
+    match stop_result {
+        Ok(StopOutcome::Stopped) => {
+            log::info!("Tray toggle: Recording stopped successfully");
+
+            // Trigger frontend post-processing via event (works from any page)
+            // (SQLite save, navigation, analytics)
+            if let Err(e) = app_clone.emit("recording-stop-complete", true) {
+                log::error!("Tray toggle: Failed to emit recording-stop-complete event: {}", e);
+            }
+        }
+        Ok(StopOutcome::AlreadyStopping) => {},
+        Ok(StopOutcome::NotActive) => update_tray_menu_async(&app_clone).await,
+        Err(e) => {
+            log::error!("Tray toggle: Failed to stop recording: {}", e);
+            // Revert tray state on error
+            update_tray_menu_async(&app_clone).await;
+        }
+    }
+}
+
+/// Pede ao frontend para iniciar uma gravação, como o botão da bandeja faz.
+/// `title`: título opcional da reunião. `focus`: trazer a janela para frente.
+pub fn start_recording_from_backend<R: Runtime>(app: &AppHandle<R>, title: Option<String>, focus: bool) {
+    if focus {
+        focus_main_window(app);
+    }
+    set_tray_state(app, RecordingState::Starting);
+    log::info!("Emitting start recording event from backend");
+    if let Some(window) = app.get_webview_window("main") {
+        if let Some(t) = title {
+            // serde_json gera uma string JS segura (com aspas e escapes).
+            let js_title = serde_json::to_string(&t).unwrap_or_else(|_| "\"\"".to_string());
+            let _ = window.eval(&format!("sessionStorage.setItem('autoStartMeetingTitle', {})", js_title));
+        }
+        let _ = window.eval("sessionStorage.setItem('autoStartRecording', 'true')");
+        let _ = window.eval("window.location.assign('/')");
+    }
 }
 
 fn pause_recording_handler<R: Runtime>(app: &AppHandle<R>) {
