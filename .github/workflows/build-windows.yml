@@ -697,6 +697,33 @@ jobs:
           path: frontend/src-tauri/binaries/onnxruntime
           key: ${{ runner.os }}-onnxruntime-x86_64-pc-windows-msvc-${{ hashFiles('frontend/src-tauri/build/onnxruntime.rs') }}
 
+      - name: Stage ONNX Runtime from NuGet if release zip is gone
+        shell: pwsh
+        run: |
+          $dest = "frontend/src-tauri/binaries/onnxruntime"
+          if (Test-Path "$dest/onnxruntime.dll") { Write-Host "ONNX Runtime already staged (cache)"; exit 0 }
+          $zip = "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip"
+          try { Invoke-WebRequest -Method Head -Uri $zip -UseBasicParsing | Out-Null; Write-Host "Release zip available, build script will download it"; exit 0 }
+          catch { Write-Host "Release zip unavailable ($($_.Exception.Message)); using NuGet package" }
+          $tmp = Join-Path $env:RUNNER_TEMP "ortnuget"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/1.22.0" -OutFile "$tmp/ort.zip" -UseBasicParsing
+          Expand-Archive "$tmp/ort.zip" -DestinationPath "$tmp/x" -Force
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          foreach ($f in 'onnxruntime.dll','onnxruntime_providers_shared.dll') {
+            $src = "$tmp/x/runtimes/win-x64/native/$f"
+            if (-not (Test-Path $src)) { throw "Missing $f in NuGet package" }
+            $sig = Get-AuthenticodeSignature $src
+            Write-Host "$f signature: $($sig.Status) $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw "$f is not validly signed by Microsoft" }
+            Copy-Item $src "$dest/$f"
+            Write-Host "$f sha256: $((Get-FileHash "$dest/$f").Hash)"
+          }
+          $lic = Get-ChildItem "$tmp/x" -File | Where-Object { $_.Name -match '^LICENSE' } | Select-Object -First 1
+          if ($lic) { Copy-Item $lic.FullName "$dest/onnxruntime-LICENSE.txt" }
+          else { Invoke-WebRequest -Uri "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.22.0/LICENSE" -OutFile "$dest/onnxruntime-LICENSE.txt" -UseBasicParsing }
+          "MEETILY_ONNXRUNTIME_PREVERIFIED=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0

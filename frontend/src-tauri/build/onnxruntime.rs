@@ -48,6 +48,7 @@ pub fn ensure_onnxruntime_runtime() {
         return;
     }
     println!("cargo:rerun-if-changed=binaries/onnxruntime");
+    println!("cargo:rerun-if-env-changed=MEETILY_ONNXRUNTIME_PREVERIFIED");
 
     let target = env::var("TARGET").expect("TARGET environment variable not set");
     if target != WINDOWS_X64_TARGET {
@@ -64,6 +65,20 @@ pub fn ensure_onnxruntime_runtime() {
         Ok(()) => {
             println!(
                 "cargo:warning=Using verified bundled ONNX Runtime from {}",
+                destination.display()
+            );
+            return;
+        }
+        Err(verification_error)
+            if env::var("MEETILY_ONNXRUNTIME_PREVERIFIED").as_deref() == Ok("1")
+                && destination.join("onnxruntime.dll").is_file()
+                && destination.join("onnxruntime_providers_shared.dll").is_file() =>
+        {
+            // Fork: the CI step already checked the Microsoft Authenticode signature
+            // of these DLLs (taken from the official NuGet package) because the
+            // release zip URL started returning 404.
+            println!(
+                "cargo:warning=Using CI-preverified ONNX Runtime from {} ({verification_error})",
                 destination.display()
             );
             return;
