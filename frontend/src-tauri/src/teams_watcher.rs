@@ -5,7 +5,11 @@
 //! Cada entrada tem LastUsedTimeStart e LastUsedTimeStop. Enquanto o app está
 //! usando o microfone, LastUsedTimeStop vale 0.
 //!
-//! Este módulo consulta esse registro a cada poucos segundos. Quando o Teams
+//! Como segundo sinal, consulta as sessões de captura de áudio do Windows (WASAPI):
+//! se um processo do Teams tem uma sessão de microfone ativa, há chamada.
+//! Em alguns PCs o registro não marca o uso; as sessões de áudio sim.
+//!
+//! Este módulo consulta esses sinais a cada poucos segundos. Quando o Teams
 //! abre o microfone (início de chamada), a gravação começa sozinha. Quando o
 //! Teams solta o microfone por um tempo (fim da chamada), a gravação para.
 //!
@@ -109,6 +113,14 @@ pub fn is_teams_key(name: &str) -> bool {
         || n.ends_with("#ms-teams.exe")
 }
 
+/// Nome do executável do Teams (novo ou clássico).
+pub fn is_teams_process(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "ms-teams.exe" | "msteams.exe" | "teams.exe"
+    )
+}
+
 pub fn autorecord_enabled() -> bool {
     !matches!(
         std::env::var("MEETILY_TEAMS_AUTORECORD").as_deref(),
@@ -131,8 +143,8 @@ mod platform {
         start > 0 && stop == 0
     }
 
-    /// true se alguma instalação do Teams estiver usando o microfone agora.
-    pub fn teams_mic_in_use() -> bool {
+    /// Sinal 1: registro de privacidade do microfone.
+    pub fn registry_in_use() -> bool {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let Ok(store) = hkcu.open_subkey(MIC_STORE) else {
             return false;
@@ -163,6 +175,82 @@ mod platform {
         }
         false
     }
+
+    fn process_name(pid: u32) -> Option<String> {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+                .is_ok();
+            let _ = CloseHandle(h);
+            if !ok {
+                return None;
+            }
+            let full = String::from_utf16_lossy(&buf[..len as usize]);
+            full.rsplit(['\\', '/']).next().map(|s| s.to_string())
+        }
+    }
+
+    /// Sinal 2: alguma sessão de captura de áudio ativa pertence ao Teams.
+    pub fn audio_session_in_use() -> bool {
+        use windows::core::Interface;
+        use windows::Win32::Media::Audio::{
+            eCapture, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
+            IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+        };
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+                    Ok(e) => e,
+                    Err(_) => return false,
+                };
+            let Ok(devices) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
+                return false;
+            };
+            let count = devices.GetCount().unwrap_or(0);
+            for i in 0..count {
+                let Ok(device) = devices.Item(i) else { continue };
+                let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                    continue;
+                };
+                let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+                for j in 0..sessions.GetCount().unwrap_or(0) {
+                    let Ok(session) = sessions.GetSession(j) else { continue };
+                    let Ok(state) = session.GetState() else { continue };
+                    if state != AudioSessionStateActive {
+                        continue;
+                    }
+                    let Ok(s2) = session.cast::<IAudioSessionControl2>() else { continue };
+                    let Ok(pid) = s2.GetProcessId() else { continue };
+                    if pid == 0 {
+                        continue;
+                    }
+                    if let Some(name) = process_name(pid) {
+                        if super::is_teams_process(&name) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    /// Retorna (registro, sessão de áudio).
+    pub fn teams_mic_signals() -> (bool, bool) {
+        (registry_in_use(), audio_session_in_use())
+    }
 }
 
 /// Inicia a vigilância em segundo plano. No macOS e no Linux não faz nada.
@@ -176,10 +264,19 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
         tauri::async_runtime::spawn(async move {
             log::info!("TeamsWatcher: iniciado");
             let mut debouncer = Debouncer::new();
+            let mut last_signals: Option<(bool, bool)> = None;
             loop {
-                let in_use = tauri::async_runtime::spawn_blocking(platform::teams_mic_in_use)
+                let signals = tauri::async_runtime::spawn_blocking(platform::teams_mic_signals)
                     .await
-                    .unwrap_or(false);
+                    .unwrap_or((false, false));
+                if last_signals != Some(signals) {
+                    log::info!(
+                        "TeamsWatcher: microfone do Teams registro={} sessao_audio={}",
+                        signals.0, signals.1
+                    );
+                    last_signals = Some(signals);
+                }
+                let in_use = signals.0 || signals.1;
                 let recording = crate::audio::recording_commands::is_recording().await;
 
                 match debouncer.step(in_use, recording, Instant::now()) {
@@ -285,6 +382,15 @@ mod tests {
         assert!(!is_teams_key("Microsoft.WindowsCamera_8wekyb3d8bbwe"));
         assert!(!is_teams_key(r"C:#Program Files#meetily#meetily.exe"));
         assert!(!is_teams_key(r"C:#Program Files#Zoom#bin#Zoom.exe"));
+    }
+
+    #[test]
+    fn teams_process_names() {
+        assert!(is_teams_process("ms-teams.exe"));
+        assert!(is_teams_process("MS-Teams.exe"));
+        assert!(is_teams_process("Teams.exe"));
+        assert!(!is_teams_process("msedge.exe"));
+        assert!(!is_teams_process("meetily.exe"));
     }
 
     #[test]
