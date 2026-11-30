@@ -225,14 +225,23 @@ impl RecordingSaver {
         // Load preferences to get base recordings folder
         let base_folder = super::recording_preferences::active_recordings_folder();
 
-        // Create meeting folder structure (with or without .checkpoints/ subdirectory)
-        let meeting_folder = create_meeting_folder(&base_folder, meeting_name, create_checkpoints)?;
+        // Fork: a pasta da reuniao (OneDrive) recebe so transcricao e metadados.
+        // O audio vai para uma pasta local temporaria, para nao subir para a nuvem.
+        // O pos-processamento (separacao de falantes) apaga o audio quando termina.
+        let meeting_folder = create_meeting_folder(&base_folder, meeting_name, false)?;
 
-        // Only initialize incremental saver if checkpoints are needed (auto_save is true)
+        let mut audio_file = String::new();
         if create_checkpoints {
-            let incremental_saver = IncrementalAudioSaver::new(meeting_folder.clone(), 48000)?;
+            let nome = meeting_folder
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_else(|| std::ffi::OsString::from("reuniao"));
+            let audio_dir = local_audio_dir().join(nome);
+            std::fs::create_dir_all(audio_dir.join(".checkpoints"))?;
+            let incremental_saver = IncrementalAudioSaver::new(audio_dir.clone(), 48000)?;
             self.incremental_saver = Some(Arc::new(AsyncMutex::new(incremental_saver)));
-            info!("Incremental audio saver initialized");
+            audio_file = audio_dir.join("audio.mp4").to_string_lossy().to_string();
+            info!("Incremental audio saver initialized (pasta local temporaria)");
         } else {
             info!("⚠️  Skipped incremental audio saver (auto-save disabled)");
         }
@@ -249,7 +258,7 @@ impl RecordingSaver {
                 microphone: None,  // Could be enhanced to store actual device names
                 system_audio: None,
             },
-            audio_file: if create_checkpoints { "audio.mp4".to_string() } else { "".to_string() },
+            audio_file,
             transcript_file: "transcripts.json".to_string(),
             sample_rate: 48000,
             status: "recording".to_string(),
@@ -368,7 +377,9 @@ impl RecordingSaver {
 
         if !should_save_audio {
             info!("⚠️  No audio saver initialized (auto-save was disabled) - skipping audio finalization");
-            info!("✅ Transcripts and metadata already saved incrementally");
+            // Fork: antes ficava status "recording" para sempre neste caminho
+            self.finish_metadata(recording_duration);
+            info!("✅ Transcripts and metadata saved");
             return Ok(None);
         }
 
@@ -407,27 +418,7 @@ impl RecordingSaver {
         }
 
         // Update metadata to completed status with actual recording duration
-        if let (Some(folder), Some(mut metadata)) = (&self.meeting_folder, self.metadata.clone()) {
-            metadata.status = "completed".to_string();
-            metadata.completed_at = Some(chrono::Utc::now().to_rfc3339());
-
-            // Use actual recording duration from RecordingState (more accurate than transcript segments)
-            // Falls back to last transcript segment if duration not provided
-            metadata.duration_seconds = recording_duration.or_else(|| {
-                if let Ok(segments) = self.transcript_segments.lock() {
-                    segments.last().map(|seg| seg.audio_end_time)
-                } else {
-                    None
-                }
-            });
-
-            if let Err(e) = self.write_metadata(folder, &metadata) {
-                error!("Failed to update metadata to completed");
-                return Err(format!("Failed to update metadata: {}", e));
-            }
-
-            info!("✅ Metadata updated with duration: {:?}s", metadata.duration_seconds);
-        }
+        self.finish_metadata(recording_duration);
 
         // Emit save event with audio and transcript paths
         let save_event = serde_json::json!({
@@ -451,6 +442,33 @@ impl RecordingSaver {
         Ok(Some(final_audio_path.to_string_lossy().to_string()))
     }
 
+    /// Fork: grava transcripts.json final, canais.json e metadata com status "completed".
+    fn finish_metadata(&self, recording_duration: Option<f64>) {
+        let Some(folder) = &self.meeting_folder else { return };
+        if let Err(_) = self.write_transcripts_json(folder) {
+            error!("Failed to write final transcripts");
+        }
+        if let Err(e) = super::channel_track::write_to(folder) {
+            warn!("Falha ao gravar canais.json: {}", e);
+        }
+        if let Some(mut metadata) = self.metadata.clone() {
+            metadata.status = "completed".to_string();
+            metadata.completed_at = Some(chrono::Utc::now().to_rfc3339());
+            metadata.duration_seconds = recording_duration.or_else(|| {
+                if let Ok(segments) = self.transcript_segments.lock() {
+                    segments.last().map(|seg| seg.audio_end_time)
+                } else {
+                    None
+                }
+            });
+            if let Err(_) = self.write_metadata(folder, &metadata) {
+                error!("Failed to update metadata to completed");
+            } else {
+                info!("✅ Metadata updated with duration: {:?}s", metadata.duration_seconds);
+            }
+        }
+    }
+
     /// Get the meeting folder path (for passing to backend)
     pub fn get_meeting_folder(&self) -> Option<&PathBuf> {
         self.meeting_folder.as_ref()
@@ -469,6 +487,14 @@ impl RecordingSaver {
     pub fn get_meeting_name(&self) -> Option<String> {
         self.meeting_name.clone()
     }
+}
+
+/// Fork: pasta local (fora do OneDrive) para o audio temporario das reunioes.
+pub fn local_audio_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("meetily-audio-temp")
 }
 
 impl Default for RecordingSaver {

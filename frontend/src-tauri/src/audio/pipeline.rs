@@ -1043,6 +1043,9 @@ impl AudioPipeline {
             VAD_REDEMPTION_TIME_MS
         );
 
+        // Fork: trilha de energia por canal, na mesma linha do tempo do VAD
+        super::channel_track::reset(sample_rate);
+
         // Initialize professional audio mixing components
         let ring_buffer = AudioMixerRingBuffer::new(sample_rate);
         let mixer = ProfessionalAudioMixer::new(sample_rate);
@@ -1128,6 +1131,9 @@ impl AudioPipeline {
     }
 
     fn emit_mixed_window(&mut self, mic_window: &[f32], sys_window: &[f32], timestamp: f64) {
+        // Fork: guarda a energia de cada canal antes de misturar
+        super::channel_track::push(mic_window, sys_window);
+
         // Simple mixing without aggressive ducking
         let mixed_clean = self.mixer.mix_window(&mic_window, &sys_window);
 
